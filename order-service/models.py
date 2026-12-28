@@ -2,11 +2,19 @@ from pydantic import BaseModel
 
 #Request Model
 class NewOrder(BaseModel):
+  order_id:int
+  product_id:int
   quantity:int
   customer_id:int
 
-#Response Model
-class Order(BaseModel):
+class UpdateOrder(BaseModel):
   order_id:int
   quantity:int
+
+#Response Model
+class OrderDetails(BaseModel):
+  order_id:int
+  product_id:int
+  quantity:int
   customer_id:int
+  status:str
