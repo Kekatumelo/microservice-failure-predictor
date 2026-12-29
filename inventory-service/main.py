@@ -1,5 +1,5 @@
 from fastapi import FastAPI,HTTPException
-from schema import ProductDetails,CreateProduct,InventoryUpdate,CreateReservation
+from models import ProductDetails,CreateProduct,InventoryUpdate,CreateReservation
 
 app=FastAPI()
 
