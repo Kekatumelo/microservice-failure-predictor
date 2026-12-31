@@ -1,75 +1,91 @@
-from fastapi import FastAPI,HTTPException
-from models import PaymentDetails,PaymentRequest
+from fastapi import FastAPI, HTTPException, Depends
+from sqlalchemy.orm import Session
+
+from models import PaymentDetails, PaymentRequest
+import db_models
+from database import engine, SessionLocal
+
+db_models.Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
 
-Payments = [{"payment_id": 1, "order_id": 9, "amount": 4500.00, "status": "pending"},{"payment_id": 2, "order_id": 11, "amount": 1200.00, "status": "successful"},{"payment_id": 3, "order_id": 13, "amount": 850.00, "status": "declined"}]
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
-#Create
+def find_payment(db: Session, payment_id: int):
+    query = db.query(db_models.Payment)
+    query = query.filter(db_models.Payment.payment_id == payment_id)
+    payment = query.with_for_update().first()
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment not found.")
+    return payment
+
+
+def change_status(db: Session, payment_id: int, allowed: list, new_status: str):
+    payment = find_payment(db, payment_id)
+    if payment.status not in allowed:
+        raise HTTPException(status_code=409, detail=f"A {payment.status} payment can't become {new_status}.")
+    payment.status = new_status
+    db.commit()
+    db.refresh(payment)
+    return payment
+
+
 @app.post("/payments", status_code=201)
-def add_to_payments(payment: PaymentRequest):
-    for entry in Payments:
-        if payment.payment_id == entry["payment_id"]:
-            raise HTTPException(status_code=409, detail="This payment ID already exists in payments")
+def add_to_payments(payment: PaymentRequest, db: Session = Depends(get_db)):
+    
+    new_payment = db_models.Payment(**payment.model_dump())
+    new_payment.status = "pending"
+    db.add(new_payment)
+    db.commit()
+    db.refresh(new_payment)
+    return {"message": "Payment invoked. Awaiting confirmation.","payment_id":new_payment.payment_id}
 
-    payment_dict = payment.model_dump()
-    payment_dict.update({"status": "pending"})
-    Payments.append(payment_dict)
-    return {"message": "Payment invoked. Awaiting confirmation."}
 
-# Read
 @app.get("/payments/{payment_id}", response_model=PaymentDetails)
-def check_payments(payment_id: int):
-    for entry in Payments:
-        if entry.get("payment_id") == payment_id:
-            return entry
-    raise HTTPException(status_code=404, detail="This particular payment ID is not in Payments")
+def check_payment(payment_id: int, db: Session = Depends(get_db)):
+    query = db.query(db_models.Payment)
+    payment = query.filter(db_models.Payment.payment_id == payment_id).first()
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment not found.")
+    return payment
 
-@app.get("/payments/order/{order_id}")
-def payment_by_order(order_id:int):
-  for entry in Payments:
-    if entry.get("order_id")==order_id:
-        return entry
-  raise HTTPException(status_code=404, detail="This particular Order ID is not in Payments")
+
+@app.get("/payments/order/{order_id}", response_model=list[PaymentDetails])
+def payments_by_order(order_id: int, db: Session = Depends(get_db)):
+    query = db.query(db_models.Payment)
+    payments = query.filter(db_models.Payment.order_id == order_id).all()
+    if len(payments) == 0:
+        raise HTTPException(status_code=404, detail="No payments found for this order.")
+    return payments
+
 
 @app.put("/payments/{payment_id}/process", response_model=PaymentDetails)
-def process_payment(payment_id: int):
-    for entry in Payments:
-        if entry["payment_id"] == payment_id:
-            if entry["status"] != "pending":
-                raise HTTPException(status_code=409, detail="Only pending or processing payments can be confirmed.")
-            entry["status"] = "processing"
-            return entry
-    raise HTTPException(status_code=404, detail="Payment not found.")
+def process_payment(payment_id: int, db: Session = Depends(get_db)):
+    return change_status(db, payment_id, ["pending"], "processing")
 
-# Confirm order
-@app.put("/payments/{payment_id}/success", response_model= PaymentDetails)
-def confirm_payment(payment_id: int):
-    for entry in Payments:
-        if entry["payment_id"] == payment_id:
-            if entry["status"] not in ["pending","processing"]:
-                raise HTTPException(status_code=409, detail="Only processing payments can be confirmed.")
-            entry["status"] = "successful"
-            return entry
-    raise HTTPException(status_code=404, detail="Payment not found.")
 
-# Cancel order
+@app.put("/payments/{payment_id}/success", response_model=PaymentDetails)
+def confirm_payment(payment_id: int, db: Session = Depends(get_db)):
+    return change_status(db, payment_id, ["processing"], "successful")
+
+
 @app.put("/payments/{payment_id}/decline", response_model=PaymentDetails)
-def decline_payment(payment_id: int):
-    for entry in Payments:
-        if entry["payment_id"] == payment_id:
-            if entry["status"] not in ["pending","processing"]:
-                raise HTTPException(status_code=409, detail="Only pending or processing payments can be declined.")
-            entry["status"] = "declined"
-            return entry
-    raise HTTPException(status_code=404, detail="Payment not found.")
+def decline_payment(payment_id: int, db: Session = Depends(get_db)):
+    return change_status(db, payment_id, ["pending", "processing"], "declined")
 
-# Delete
+
 @app.delete("/payments/{payment_id}")
-def delete_payment(payment_id: int):
-    for index, entry in enumerate(Payments):
-        if entry.get("payment_id") == payment_id:
-            Payments.pop(index)
-            return {"status": "deleted", "payment_id": payment_id}
-    raise HTTPException(status_code=404, detail="Payment not found.")
+def delete_payment(payment_id: int, db: Session = Depends(get_db)):
+    payment = find_payment(db, payment_id)
+    if payment.status == "successful":
+        raise HTTPException(status_code=409, detail="Successful payments can't be deleted.")
+    db.delete(payment)
+    db.commit()
+    return {"status": "deleted", "payment_id": payment_id}

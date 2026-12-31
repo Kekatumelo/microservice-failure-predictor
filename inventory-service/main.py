@@ -18,118 +18,121 @@ def get_db():
     finally:
         db.close()
 
+def find_product(db: Session, product_id: int):
+    query = db.query(db_models.Products)
+    query = query.filter(db_models.Products.product_id == product_id)
+    return query.with_for_update().first()
 
-# Create
+
+def total_reserved(db: Session, product_id: int):
+    query = db.query(db_models.Reservation)
+    query = query.filter(db_models.Reservation.product_id == product_id)
+    query = query.filter(db_models.Reservation.status == "reserved")
+
+    total = 0
+    for reservation in query.all():
+        total += reservation.quantity
+    return total
+
 @app.post("/inventory", status_code=201)
 def add_to_inventory(product: CreateProduct, db: Session = Depends(get_db)):
+    query = db.query(db_models.Products)
+    query = query.filter(db_models.Products.product_id == product.product_id)
 
-    for item in db.query(db_models.Products).all():
-        if product.product_id != item.product_id:
-            continue
-        else:
-            raise HTTPException(
-                status_code=409,
-                detail="This product already exists in the inventory"
-            )
+    if query.first() is not None:
+        raise HTTPException(status_code=409, detail="This product already exists in the inventory.")
 
     new_product = db_models.Products(**product.model_dump())
-
     db.add(new_product)
     db.commit()
 
     return {"message": "Product added successfully."}
 
 
-from sqlalchemy import func
-
 @app.post("/reservation", status_code=201)
 def reserve_inventory(product: CreateReservation, db: Session = Depends(get_db)):
-    if product.quantity <= 0:
-        raise HTTPException(status_code=422,detail="Reservation quantity must be greater than zero.")
-    item = (db.query(db_models.Products).filter(db_models.Products.product_id == product.product_id).with_for_update().first())
-
+    
+    item = find_product(db, product.product_id)
     if item is None:
-        raise HTTPException(status_code=404,detail="This particular product ID is not in inventory.")
+        raise HTTPException(status_code=404, detail="This product ID is not in inventory.")
 
-    reserved_quantity = (
-        db.query(func.coalesce(func.sum(db_models.Reservation.quantity), 0))
-        .filter(db_models.Reservation.product_id == product.product_id,db_models.Reservation.status == "reserved",).scalar())
-
-    if product.quantity > item.quantity - reserved_quantity:
+    available = item.quantity - total_reserved(db, product.product_id)
+    if product.quantity > available:
         raise HTTPException(status_code=409, detail="Not enough stock available.")
 
-    db.add(db_models.Reservation(order_id=product.order_id,product_id=product.product_id,quantity=product.quantity,status="reserved",))
+    new_reservation = db_models.Reservation(
+        order_id=product.order_id,
+        product_id=product.product_id,
+        quantity=product.quantity,
+        status="reserved",
+    )
+    db.add(new_reservation)
     db.commit()
 
     return {"message": "Inventory successfully reserved."}
-# Read
+
 @app.get("/inventory/{product_id}", response_model=ProductDetails)
 def check_item(product_id: int, db: Session = Depends(get_db)):
-  product= db.query(db_models.Products).filter(db_models.Products.product_id==product_id).first()
+    query = db.query(db_models.Products)
+    product = query.filter(db_models.Products.product_id == product_id).first()
 
-  if product is None:
-    raise HTTPException(status_code=404,detail="This particular product id is not in inventory")
-  return product
+    if product is None:
+        raise HTTPException(status_code=404, detail="Product not found.")
 
-# Update
+    return product
+
+
 @app.put("/inventory/{product_id}/quantity", response_model=ProductDetails)
 def update_inventory(product_id: int, product: InventoryUpdate, db: Session = Depends(get_db)):
+    item = find_product(db, product_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Product not found.")
 
-  item_query = db.query(db_models.Products).filter(db_models.Products.product_id == product_id)
-  item=item_query.first()
-  if item==None:
-    raise HTTPException(status_code=404,detail="Product not found.")
+    if product.quantity < total_reserved(db, product_id):
+        raise HTTPException(status_code=409, detail="Quantity is below reserved stock.")
 
-  item_query.update({})
+    item.quantity = product.quantity
+    db.commit()
+    db.refresh(item)
 
-  db.commit()
-
-  return {"Data":"successful"}
+    return item
 
 
 @app.patch("/reservations/{order_id}/release")
 def release_inventory(order_id: int, db: Session = Depends(get_db)):
+    query = db.query(db_models.Reservation)
+    query = query.filter(db_models.Reservation.order_id == order_id)
+    reservations = query.with_for_update().all()
 
-    item = db.query(db_models.Reservation).filter(
-        db_models.Reservation.order_id == order_id
-    ).first()
+    if len(reservations) == 0:
+        raise HTTPException(status_code=404, detail="No reservation found for this order.")
 
-    if item is None:
-        raise HTTPException(
-            status_code=404,
-            detail="No reservation found for this order."
-        )
+    released_count = 0
+    for reservation in reservations:
+      if reservation.status == "reserved":
+        reservation.status = "released"
+        released_count += 1
 
-    if str(item.status) == "released":
-        raise HTTPException(
-            status_code=409,
-            detail="This reservation has already been released."
-        )
-
-    if str(item.status) != "reserved":
-      raise HTTPException(status_code=409,detail="This reservation cannot be released.")
-
-    item.status = "released"
+    if released_count == 0:
+        raise HTTPException(status_code=409, detail="This order has nothing left to release.")
 
     db.commit()
-    db.refresh(item)
 
-    return {
-        "message": "Inventory successfully released.",
-        "order_id": order_id
-    }
+    return {"message": "Inventory successfully released.", "order_id": order_id}
 
 
-# Delete
 @app.delete("/inventory/{product_id}")
 def delete_item(product_id: int, db: Session = Depends(get_db)):
-  product=db.query(db_models.Products).filter(db_models.Products.product_id==product_id)
-  if product.first()==None:
-    raise HTTPException(status_code=404,detail="Product not found.")
-  product.delete(synchronize_session=False)
-            
-  db.commit()
+    item = find_product(db, product_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Product not found.")
 
-  return {"status": "deleted","product_id": product_id}
+    query = db.query(db_models.Reservation)
+    query = query.filter(db_models.Reservation.product_id == product_id)
+    if query.first() is not None:
+        raise HTTPException(status_code=409, detail="Product has reservations and can't be deleted.")
 
-            
+    db.delete(item)
+    db.commit()
+
+    return {"status": "deleted", "product_id": product_id}
