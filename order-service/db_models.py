@@ -4,7 +4,7 @@ from database import Base
 class Order(Base):
     __tablename__ = "Orders"
 
-    order_id = Column(Integer, primary_key=True, autoincrement=False)
+    order_id = Column(Integer, primary_key=True, autoincrement=True)
     product_id = Column(Integer, nullable=False)
     quantity = Column(Integer, nullable=False)
     customer_id = Column(Integer, nullable=False)

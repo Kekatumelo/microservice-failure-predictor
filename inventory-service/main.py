@@ -36,26 +36,17 @@ def total_reserved(db: Session, product_id: int):
 
 @app.post("/inventory", status_code=201)
 def add_to_inventory(product: CreateProduct, db: Session = Depends(get_db)):
-    query = db.query(db_models.Products)
-    query = query.filter(db_models.Products.product_id == product.product_id)
-
-    if query.first() is not None:
-        raise HTTPException(status_code=409, detail="This product already exists in the inventory.")
-
     new_product = db_models.Products(**product.model_dump())
     db.add(new_product)
     db.commit()
-
-    return {"message": "Product added successfully."}
+    db.refresh(new_product)
+    return {"message": "Product added successfully.","product_id": new_product.product_id}
 
 
 @app.post("/reservation", status_code=201)
 def reserve_inventory(product: CreateReservation, db: Session = Depends(get_db)):
     
     item = find_product(db, product.product_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="This product ID is not in inventory.")
-
     available = item.quantity - total_reserved(db, product.product_id)
     if product.quantity > available:
         raise HTTPException(status_code=409, detail="Not enough stock available.")
@@ -80,6 +71,38 @@ def check_item(product_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Product not found.")
 
     return product
+
+
+@app.post("/reservation/{order_id}/fulfil")
+def fulfil_reservation(order_id: int, db: Session = Depends(get_db)):
+
+    reservations = db.query(db_models.Reservation)
+    reservations = reservations.filter(
+        db_models.Reservation.order_id == order_id,
+        db_models.Reservation.status == "reserved"
+    )
+    reservations = reservations.with_for_update().all()
+
+    if not reservations:
+        raise HTTPException(status_code=404,detail="No active reservations found for this order.")
+
+    for reservation in reservations:
+
+        item = find_product(db, reservation.product_id)
+
+        if item is None:
+            raise HTTPException(status_code=404,detail="Reserved product could not be found.")
+
+        if item.quantity < reservation.quantity:
+            raise HTTPException(status_code=409,detail="Insufficient inventory to fulfil reservation.")
+
+        item.quantity -= reservation.quantity
+        reservation.status = "fulfilled"
+
+    db.commit()
+
+    return {"message": "Reservation successfully fulfilled.","order_id": order_id}
+
 
 
 @app.put("/inventory/{product_id}/quantity", response_model=ProductDetails)

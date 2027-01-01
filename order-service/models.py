@@ -2,7 +2,6 @@ from pydantic import BaseModel
 
 #Request Model
 class NewOrder(BaseModel):
-  order_id:int
   product_id:int
   quantity:int
   customer_id:int

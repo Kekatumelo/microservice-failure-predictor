@@ -39,32 +39,48 @@ def change_status(db: Session, order_id: int, allowed: list, new_status: str):
     return order
 
 
+
 @app.post("/orders", status_code=201)
 def add_to_orders(order: NewOrder, db: Session = Depends(get_db)):
-    query = db.query(db_models.Order)
-    query = query.filter(db_models.Order.order_id == order.order_id)
-    if query.first() is not None:
-        raise HTTPException(status_code=409, detail="This order ID already exists.")
-
     new_order = db_models.Order(**order.model_dump())
     new_order.status = "pending"
+
     db.add(new_order)
     db.commit()
-    response = httpx.post(
-    "http://localhost:8002/reservation",
-    json={
-        "order_id": order.order_id,
-        "product_id": order.product_id,
-        "quantity": order.quantity
-    }
-)
-    product_response = httpx.get(f"http://localhost:8002/inventory/{order.product_id}")
+    db.refresh(new_order)
 
-    product = product_response.json()
-    print(product)
-    amount = product["price"] * order.quantity
-    payment_response = httpx.post("http://localhost:8003/payments",json={"order_id": order.order_id,"amount": amount})
-    return payment_response.json()
+    try:
+        product_response = httpx.get(
+            f"http://inventory-service:8002/inventory/{order.product_id}"
+        )
+        product_response.raise_for_status()
+
+        product = product_response.json()
+        amount = product["price"] * order.quantity
+
+        # Reserve inventory
+        response = httpx.post(
+            "http://inventory-service:8002/reservation",
+            json={"order_id": new_order.order_id,"product_id": order.product_id,"quantity": order.quantity}
+        )
+        response.raise_for_status()
+
+        payment_response = httpx.post(
+            "http://payments-service:8003/payments",
+            json={
+                "order_id": new_order.order_id,
+                "amount": amount
+            }
+        )
+        payment_response.raise_for_status()
+
+    except httpx.HTTPStatusError as error:
+        raise HTTPException(status_code=502,detail=f"A downstream service returned an error: {error.response.text}")
+
+    except httpx.RequestError:
+        raise HTTPException(status_code=503,detail="A required service is currently unavailable.")
+
+    return {"order_id": new_order.order_id,"payment": payment_response.json()}
 
 
 @app.get("/orders/{order_id}", response_model=OrderDetails)
@@ -75,16 +91,6 @@ def check_order(order_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Order not found.")
     return order
 
-
-@app.put("/orders/{order_id}/quantity", response_model=OrderDetails)
-def update_order(order_id: int, changes: UpdateOrder, db: Session = Depends(get_db)):
-    order = find_order(db, order_id)
-    if order.status != "pending":
-        raise HTTPException(status_code=409, detail="Only pending orders can be updated.")
-    order.quantity = changes.quantity
-    db.commit()
-    db.refresh(order)
-    return order
 
 
 @app.put("/orders/{order_id}/process", response_model=OrderDetails)
@@ -102,9 +108,3 @@ def cancel_order(order_id: int, db: Session = Depends(get_db)):
     return change_status(db, order_id, ["pending", "processing"], "cancelled")
 
 
-@app.delete("/orders/{order_id}")
-def delete_order(order_id: int, db: Session = Depends(get_db)):
-    order = find_order(db, order_id)
-    db.delete(order)
-    db.commit()
-    return {"status": "deleted", "order_id": order_id}

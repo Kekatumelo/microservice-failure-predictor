@@ -2,7 +2,6 @@ from pydantic import BaseModel
 
 #Request Model
 class CreateProduct(BaseModel):
-  product_id:int
   product_name:str
   quantity:int
   price:float
